@@ -1,0 +1,100 @@
+from datetime import date, datetime
+from typing import Literal, Optional
+from pydantic import BaseModel
+
+
+# --- Create payloads (one per finance category) ---
+class SavingsCreate(BaseModel):
+    type: Literal["Deposit", "Withdrawal"]
+    amount: float
+    date: date
+
+
+class LoanCreate(BaseModel):
+    type: Literal["New Loan", "Payment"]
+    amount: float
+    date: date
+
+
+class DuesCreate(BaseModel):
+    month: str
+    amount: float
+    date: date
+
+
+class GrantCreate(BaseModel):
+    purpose: str
+    amount: float
+    date: date
+
+
+class PenaltyCreate(BaseModel):
+    reason: str
+    amount: float
+    status: Literal["Pending", "Paid"] = "Pending"
+    date: date
+
+
+# --- Record responses ---
+class SavingsRecordOut(BaseModel):
+    date: date
+    type: str
+    amount: float
+
+    class Config:
+        from_attributes = True
+
+
+class LoanRecordOut(BaseModel):
+    date: date
+    type: str
+    amount: float
+
+    class Config:
+        from_attributes = True
+
+
+class DuesRecordOut(BaseModel):
+    date: date
+    month: str
+    amount: float
+
+    class Config:
+        from_attributes = True
+
+
+class GrantRecordOut(BaseModel):
+    date: date
+    purpose: str
+    amount: float
+
+    class Config:
+        from_attributes = True
+
+
+class PenaltyRecordOut(BaseModel):
+    date: date
+    reason: str
+    amount: float
+    status: str
+
+    class Config:
+        from_attributes = True
+
+
+# --- Full member finance profile (mirrors Finance.vue's expected shape) ---
+class MemberFinanceProfile(BaseModel):
+    id: str
+    name: str
+    status: str
+    joined: Optional[date] = None
+    savings: float
+    loanBalance: float
+    duesPaidCount: int
+    grantsReceived: float
+    penaltiesOwed: float
+    savingsRecords: list[SavingsRecordOut]
+    loanRecords: list[LoanRecordOut]
+    duesRecords: list[DuesRecordOut]
+    grantRecords: list[GrantRecordOut]
+    penaltyRecords: list[PenaltyRecordOut]

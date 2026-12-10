@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from database import get_db
+from auth.dependencies import get_current_admin, get_current_user
 from models.models import (
     addMember,
     SavingsRecord,
@@ -22,6 +23,7 @@ from schemas.finance import (
     GrantCreate,
     PenaltyCreate,
     MemberFinanceProfile,
+    FinanceDashboardSummary,
 )
 
 router = APIRouter(
@@ -97,14 +99,205 @@ def _build_profile(member: addMember, db: Session) -> dict:
     }
 
 
+@router.get("/summary", response_model=FinanceDashboardSummary)
+def get_finance_summary(
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
+    members = db.query(addMember).all()
+    member_names = {member.MemberID: member.fullname for member in members}
+
+    savings_rows = db.query(SavingsRecord).all()
+    loan_rows = db.query(LoanRecord).all()
+    dues_rows = db.query(DuesRecord).all()
+    grant_rows = db.query(GrantRecord).all()
+    penalty_rows = db.query(PenaltyRecord).all()
+
+    savings_total = sum(float(row.amount) for row in savings_rows)
+    dues_total = sum(float(row.amount) for row in dues_rows)
+    grants_total = sum(float(row.amount) for row in grant_rows)
+    penalties_total = sum(float(row.amount) for row in penalty_rows)
+    penalties_pending = sum(
+        float(row.amount) for row in penalty_rows if row.status == "Pending"
+    )
+
+    loan_map = {}
+    for row in loan_rows:
+        bucket = loan_map.setdefault(
+            row.member_id,
+            {
+                "memberId": row.member_id,
+                "member": member_names.get(row.member_id, row.member_id),
+                "principal": 0.0,
+                "balance": 0.0,
+            },
+        )
+        if row.type == "New Loan":
+            bucket["principal"] += float(row.amount)
+        bucket["balance"] += float(row.amount)
+
+    loans = []
+    loan_total = 0.0
+    active_loans = 0
+    for bucket in loan_map.values():
+        balance = max(0.0, bucket["balance"])
+        status = "Active" if balance > 0 else "Settled"
+        loan_total += balance
+        if status == "Active":
+            active_loans += 1
+
+        loans.append(
+            {
+                "memberId": bucket["memberId"],
+                "member": bucket["member"],
+                "principal": round(bucket["principal"], 2),
+                "balance": round(balance, 2),
+                "status": status,
+            }
+        )
+
+    loans.sort(key=lambda item: item["balance"], reverse=True)
+
+    activities = []
+
+    for row in savings_rows:
+        member_name = member_names.get(row.member_id, row.member_id)
+        activities.append(
+            {
+                "id": f"savings-{row.id}",
+                "date": row.date,
+                "createdAt": row.created_at,
+                "memberId": row.member_id,
+                "member": member_name,
+                "type": "savings",
+                "typeLabel": "Savings",
+                "details": f"{row.type} - {member_name}",
+                "note": row.type,
+                "status": None,
+                "amount": float(row.amount),
+            }
+        )
+
+    for row in loan_rows:
+        member_name = member_names.get(row.member_id, row.member_id)
+        activities.append(
+            {
+                "id": f"loan-{row.id}",
+                "date": row.date,
+                "createdAt": row.created_at,
+                "memberId": row.member_id,
+                "member": member_name,
+                "type": "loan",
+                "typeLabel": "Loan",
+                "details": f"{row.type} - {member_name}",
+                "note": row.type,
+                "status": None,
+                "amount": float(row.amount),
+            }
+        )
+
+    for row in dues_rows:
+        member_name = member_names.get(row.member_id, row.member_id)
+        activities.append(
+            {
+                "id": f"dues-{row.id}",
+                "date": row.date,
+                "createdAt": row.created_at,
+                "memberId": row.member_id,
+                "member": member_name,
+                "type": "dues",
+                "typeLabel": "Monthly Dues",
+                "details": f"{row.month} dues - {member_name}",
+                "note": row.month,
+                "status": None,
+                "amount": float(row.amount),
+            }
+        )
+
+    for row in grant_rows:
+        member_name = member_names.get(row.member_id, row.member_id)
+        activities.append(
+            {
+                "id": f"grant-{row.id}",
+                "date": row.date,
+                "createdAt": row.created_at,
+                "memberId": row.member_id,
+                "member": member_name,
+                "type": "social",
+                "typeLabel": "Grant",
+                "details": f"{row.purpose} - {member_name}",
+                "note": row.purpose,
+                "status": None,
+                "amount": -abs(float(row.amount)),
+            }
+        )
+
+    for row in penalty_rows:
+        member_name = member_names.get(row.member_id, row.member_id)
+        activities.append(
+            {
+                "id": f"penalty-{row.id}",
+                "date": row.date,
+                "createdAt": row.created_at,
+                "memberId": row.member_id,
+                "member": member_name,
+                "type": "penalty",
+                "typeLabel": "Penalty",
+                "details": f"{row.reason} ({row.status}) - {member_name}",
+                "note": row.reason,
+                "status": row.status,
+                "amount": -abs(float(row.amount)),
+            }
+        )
+
+    activities.sort(
+        key=lambda item: (
+            item["date"].isoformat(),
+            item["createdAt"].isoformat() if item["createdAt"] else "",
+            item["id"],
+        ),
+        reverse=True,
+    )
+
+    return {
+        "totals": {
+            "members": len(members),
+            "savings": round(savings_total, 2),
+            "loan": round(loan_total, 2),
+            "dues": round(dues_total, 2),
+            "grants": round(grants_total, 2),
+            "penalties": round(penalties_total, 2),
+            "penaltiesPending": round(penalties_pending, 2),
+            "pendingPenalties": sum(1 for row in penalty_rows if row.status == "Pending"),
+            "activeLoans": active_loans,
+            "duesPayments": len(dues_rows),
+            "grantsCount": len(grant_rows),
+        },
+        "loans": loans,
+        "activities": activities,
+    }
+
+
 @router.get("/{member_id}", response_model=MemberFinanceProfile)
-def get_member_finance(member_id: str, db: Session = Depends(get_db)):
+def get_member_finance(
+    member_id: str,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    if current_user.get("role") != "admin" and current_user.get("sub") != member_id:
+        raise HTTPException(status_code=403, detail="You can only view your own records")
+
     member = _get_member_or_404(member_id, db)
     return _build_profile(member, db)
 
 
 @router.post("/{member_id}/savings", response_model=MemberFinanceProfile)
-def add_savings_entry(member_id: str, payload: SavingsCreate, db: Session = Depends(get_db)):
+def add_savings_entry(
+    member_id: str,
+    payload: SavingsCreate,
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
     member = _get_member_or_404(member_id, db)
 
     signed_amount = -abs(payload.amount) if payload.type == "Withdrawal" else abs(payload.amount)
@@ -121,7 +314,12 @@ def add_savings_entry(member_id: str, payload: SavingsCreate, db: Session = Depe
 
 
 @router.post("/{member_id}/loan", response_model=MemberFinanceProfile)
-def add_loan_entry(member_id: str, payload: LoanCreate, db: Session = Depends(get_db)):
+def add_loan_entry(
+    member_id: str,
+    payload: LoanCreate,
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
     member = _get_member_or_404(member_id, db)
 
     signed_amount = abs(payload.amount) if payload.type == "New Loan" else -abs(payload.amount)
@@ -138,7 +336,12 @@ def add_loan_entry(member_id: str, payload: LoanCreate, db: Session = Depends(ge
 
 
 @router.post("/{member_id}/dues", response_model=MemberFinanceProfile)
-def add_dues_entry(member_id: str, payload: DuesCreate, db: Session = Depends(get_db)):
+def add_dues_entry(
+    member_id: str,
+    payload: DuesCreate,
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
     member = _get_member_or_404(member_id, db)
 
     entry = DuesRecord(
@@ -154,7 +357,12 @@ def add_dues_entry(member_id: str, payload: DuesCreate, db: Session = Depends(ge
 
 
 @router.post("/{member_id}/grants", response_model=MemberFinanceProfile)
-def add_grant_entry(member_id: str, payload: GrantCreate, db: Session = Depends(get_db)):
+def add_grant_entry(
+    member_id: str,
+    payload: GrantCreate,
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
     member = _get_member_or_404(member_id, db)
 
     entry = GrantRecord(
@@ -170,7 +378,12 @@ def add_grant_entry(member_id: str, payload: GrantCreate, db: Session = Depends(
 
 
 @router.post("/{member_id}/penalties", response_model=MemberFinanceProfile)
-def add_penalty_entry(member_id: str, payload: PenaltyCreate, db: Session = Depends(get_db)):
+def add_penalty_entry(
+    member_id: str,
+    payload: PenaltyCreate,
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
     member = _get_member_or_404(member_id, db)
 
     entry = PenaltyRecord(

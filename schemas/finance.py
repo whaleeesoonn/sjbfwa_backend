@@ -98,3 +98,47 @@ class MemberFinanceProfile(BaseModel):
     duesRecords: list[DuesRecordOut]
     grantRecords: list[GrantRecordOut]
     penaltyRecords: list[PenaltyRecordOut]
+
+
+# --- Admin dashboard summary ---
+class FinanceActivityOut(BaseModel):
+    id: str
+    date: date
+    createdAt: Optional[datetime] = None
+    memberId: str
+    member: str
+    type: str
+    typeLabel: str
+    details: str
+    note: Optional[str] = None
+    status: Optional[str] = None
+    amount: float
+
+
+class FinanceLoanBalanceOut(BaseModel):
+    memberId: str
+    member: str
+    principal: float
+    balance: float
+    status: str
+
+
+class FinanceDashboardTotals(BaseModel):
+    members: int
+    savings: float
+    loan: float
+    dues: float
+    grants: float
+    penalties: float
+    penaltiesPending: float
+    pendingPenalties: int
+    activeLoans: int
+    duesPayments: int
+    grantsCount: int
+
+
+class FinanceDashboardSummary(BaseModel):
+    totals: FinanceDashboardTotals
+    loans: list[FinanceLoanBalanceOut]
+    activities: list[FinanceActivityOut]
+

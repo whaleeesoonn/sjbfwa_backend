@@ -1,6 +1,6 @@
 
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, DateTime, Date, Float, ForeignKey
+from sqlalchemy import Column, Integer, String, DateTime, Date, Float, ForeignKey, Index, Text
 from sqlalchemy.orm import relationship
 from database import Base
 from sqlalchemy.sql import func
@@ -43,6 +43,11 @@ class addMember(Base):
         String(255),
         nullable=False
     )
+
+    # Soft-deletion / archive fields. A member with archived_at set is not an
+    # active member and is permanently deleted after permanent_delete_at.
+    archived_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    permanent_delete_at = Column(DateTime(timezone=True), nullable=True, index=True)
 
     savings_records = relationship("SavingsRecord", back_populates="member", cascade="all, delete-orphan")
     loan_records = relationship("LoanRecord", back_populates="member", cascade="all, delete-orphan")
@@ -95,8 +100,9 @@ class GrantRecord(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     member_id = Column(String(20), ForeignKey("addmembers.MemberID", ondelete="CASCADE"), nullable=False, index=True)
+    type = Column(String(20), nullable=False, default="Deposit")  # "Deposit" | "Withdrawal"
     purpose = Column(String(255), nullable=False)
-    amount = Column(Float, nullable=False)
+    amount = Column(Float, nullable=False)  # signed: + deposit, - withdrawal
     date = Column(Date, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
@@ -114,4 +120,41 @@ class PenaltyRecord(Base):
     date = Column(Date, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
+    # Automatic loan penalty tracking. Manual penalties leave these NULL.
+    loan_record_id = Column(Integer, ForeignKey("loan_records.id", ondelete="SET NULL"), nullable=True, index=True)
+    penalty_period = Column(Integer, nullable=True)
+    source = Column(String(20), nullable=False, default="Manual")  # "Manual" | "Automatic"
+
     member = relationship("addMember", back_populates="penalty_records")
+
+    __table_args__ = (
+        Index(
+            "uq_penalty_loan_period",
+            "loan_record_id",
+            "penalty_period",
+            unique=True,
+            postgresql_where=(loan_record_id.isnot(None)),
+        ),
+    )
+
+
+class GovernmentGrant(Base):
+    """Association-level government grant program (not a member disbursement)."""
+
+    __tablename__ = "government_grants"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String(200), nullable=False)
+    agency = Column(String(200), nullable=False)
+    description = Column(Text, nullable=False)
+    amount = Column(Float, nullable=False)
+    date = Column(Date, nullable=False)
+    status = Column(String(30), nullable=False, default="Announced")
+    remarks = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )

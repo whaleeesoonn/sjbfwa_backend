@@ -1,6 +1,7 @@
 # routers/member.py
 
 import re
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
@@ -13,6 +14,14 @@ from auth.password import (
     hash_member_password,
     verify_member_password,
     is_legacy_member_hash,
+)
+from services.archive import (
+    RETENTION_DAYS,
+    archive_member,
+    purge_expired_archived_members,
+    remaining_days,
+    restore_member,
+    utcnow,
 )
 
 router = APIRouter(
@@ -49,6 +58,33 @@ def _generate_member_id(db: Session) -> str:
         next_number += 1
 
 
+def _archive_payload(member: addMember) -> dict:
+    savings = round(sum(float(row.amount) for row in member.savings_records), 2)
+    loan_balance = round(
+        max(0.0, sum(float(row.amount) for row in member.loan_records)), 2
+    )
+    dues_total = round(sum(float(row.amount) for row in member.dues_records), 2)
+    grants_total = round(sum(float(row.amount) for row in member.grant_records), 2)
+    penalties_total = round(
+        sum(float(row.amount) for row in member.penalty_records), 2
+    )
+
+    return {
+        "MemberID": member.MemberID,
+        "fullname": member.fullname,
+        "date_joined": member.date_joined,
+        "archived_at": member.archived_at,
+        "permanent_delete_at": member.permanent_delete_at,
+        "remaining_days": remaining_days(member.permanent_delete_at),
+        "savings": savings,
+        "loanBalance": loan_balance,
+        "dues": dues_total,
+        "grants": grants_total,
+        "penalties": penalties_total,
+        "retentionDays": RETENTION_DAYS,
+    }
+
+
 @router.post("/login")
 def member_login(
     payload: MemberLogin,
@@ -66,6 +102,12 @@ def member_login(
         raise HTTPException(
             status_code=401,
             detail="Invalid member ID or password",
+        )
+
+    if member.archived_at is not None:
+        raise HTTPException(
+            status_code=403,
+            detail="This member account has been archived and can no longer sign in.",
         )
 
     if is_legacy_member_hash(member.password_hash):
@@ -143,7 +185,12 @@ def get_members(
     db: Session = Depends(get_db),
     current_admin: dict = Depends(get_current_admin),
 ):
-    members = db.query(addMember).all()
+    members = (
+        db.query(addMember)
+        .filter(addMember.archived_at.is_(None))
+        .order_by(addMember.MemberID)
+        .all()
+    )
 
     return [
         {
@@ -153,6 +200,103 @@ def get_members(
         }
         for member in members
     ]
+
+
+@router.get("/archived")
+def get_archived_members(
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
+    # Purge first so the list always reflects the stored retention deadlines,
+    # even when the background cleanup has not run yet.
+    purge_expired_archived_members(db)
+
+    members = (
+        db.query(addMember)
+        .filter(addMember.archived_at.isnot(None))
+        .order_by(addMember.archived_at.desc())
+        .all()
+    )
+
+    return [_archive_payload(member) for member in members]
+
+
+@router.get("/archived/{member_id}")
+def get_archived_member(
+    member_id: str,
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
+    member = (
+        db.query(addMember)
+        .filter(addMember.MemberID == member_id)
+        .first()
+    )
+
+    if not member or member.archived_at is None:
+        raise HTTPException(status_code=404, detail="Archived member not found")
+
+    return _archive_payload(member)
+
+
+@router.post("/archived/{member_id}/restore")
+def restore_archived_member(
+    member_id: str,
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
+    member = (
+        db.query(addMember)
+        .filter(addMember.MemberID == member_id)
+        .first()
+    )
+
+    if not member or member.archived_at is None:
+        raise HTTPException(status_code=404, detail="Archived member not found")
+
+    restore_member(db, member)
+
+    return {
+        "success": True,
+        "message": "Member restored successfully",
+        "MemberID": member.MemberID,
+        "fullname": member.fullname,
+    }
+
+
+@router.delete("/archived/{member_id}")
+def permanently_delete_archived_member(
+    member_id: str,
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
+    member = (
+        db.query(addMember)
+        .filter(addMember.MemberID == member_id)
+        .first()
+    )
+
+    if not member or member.archived_at is None:
+        raise HTTPException(status_code=404, detail="Archived member not found")
+
+    deadline = member.permanent_delete_at
+    if deadline is not None:
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)
+        if deadline > utcnow():
+            raise HTTPException(
+                status_code=409,
+                detail="The 10-day retention period has not expired yet.",
+            )
+
+    db.delete(member)
+    db.commit()
+
+    return {
+        "success": True,
+        "message": "Archived member permanently deleted",
+        "MemberID": member_id,
+    }
 
 
 @router.delete("/{member_id}")
@@ -173,11 +317,19 @@ def remove_member(
             detail="Member not found"
         )
 
-    db.delete(member)
-    db.commit()
+    if member.archived_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Member is already archived",
+        )
+
+    archive_member(db, member)
 
     return {
         "success": True,
-        "message": "Member removed successfully",
-        "MemberID": member_id
+        "message": "Member moved to the Archive for 10 days",
+        "MemberID": member_id,
+        "archived_at": member.archived_at,
+        "permanent_delete_at": member.permanent_delete_at,
+        "remaining_days": remaining_days(member.permanent_delete_at),
     }

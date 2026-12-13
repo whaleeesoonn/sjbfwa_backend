@@ -1,42 +1,46 @@
 from datetime import date, datetime
 from typing import Literal, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+MAX_AMOUNT = 100_000_000
 
 
 # --- Create payloads (one per finance category) ---
 class SavingsCreate(BaseModel):
     type: Literal["Deposit", "Withdrawal"]
-    amount: float
+    amount: float = Field(gt=0, le=MAX_AMOUNT)
     date: date
 
 
 class LoanCreate(BaseModel):
     type: Literal["New Loan", "Payment"]
-    amount: float
+    amount: float = Field(gt=0, le=MAX_AMOUNT)
     date: date
 
 
 class DuesCreate(BaseModel):
-    month: str
-    amount: float
+    month: str = Field(min_length=1, max_length=20)
+    amount: float = Field(gt=0, le=MAX_AMOUNT)
     date: date
 
 
 class GrantCreate(BaseModel):
-    purpose: str
-    amount: float
+    type: Literal["Deposit", "Withdrawal"] = "Deposit"
+    purpose: Optional[str] = Field(default=None, max_length=255)
+    amount: float = Field(gt=0, le=MAX_AMOUNT)
     date: date
 
 
 class PenaltyCreate(BaseModel):
-    reason: str
-    amount: float
+    reason: str = Field(min_length=1, max_length=255)
+    amount: float = Field(gt=0, le=MAX_AMOUNT)
     status: Literal["Pending", "Paid"] = "Pending"
     date: date
 
 
 # --- Record responses ---
 class SavingsRecordOut(BaseModel):
+    id: int
     date: date
     type: str
     amount: float
@@ -46,6 +50,7 @@ class SavingsRecordOut(BaseModel):
 
 
 class LoanRecordOut(BaseModel):
+    id: int
     date: date
     type: str
     amount: float
@@ -55,6 +60,7 @@ class LoanRecordOut(BaseModel):
 
 
 class DuesRecordOut(BaseModel):
+    id: int
     date: date
     month: str
     amount: float
@@ -64,7 +70,9 @@ class DuesRecordOut(BaseModel):
 
 
 class GrantRecordOut(BaseModel):
+    id: int
     date: date
+    type: str = "Deposit"
     purpose: str
     amount: float
 
@@ -73,13 +81,25 @@ class GrantRecordOut(BaseModel):
 
 
 class PenaltyRecordOut(BaseModel):
+    id: int
     date: date
     reason: str
     amount: float
     status: str
+    source: str = "Manual"
 
     class Config:
         from_attributes = True
+
+
+class LoanPenaltyOut(BaseModel):
+    id: int
+    loanId: Optional[int] = None
+    period: Optional[int] = None
+    date: date
+    amount: float
+    status: str
+    reason: str
 
 
 # --- Full member finance profile (mirrors Finance.vue's expected shape) ---
@@ -92,7 +112,10 @@ class MemberFinanceProfile(BaseModel):
     loanBalance: float
     duesPaidCount: int
     grantsReceived: float
+    socialFundsBalance: float = 0
     penaltiesOwed: float
+    loanPenaltyTotal: float = 0
+    loanPenalties: list[LoanPenaltyOut] = Field(default_factory=list)
     savingsRecords: list[SavingsRecordOut]
     loanRecords: list[LoanRecordOut]
     duesRecords: list[DuesRecordOut]
@@ -142,3 +165,34 @@ class FinanceDashboardSummary(BaseModel):
     loans: list[FinanceLoanBalanceOut]
     activities: list[FinanceActivityOut]
 
+
+# --- Transaction editing / searching ---
+class FinanceEntryUpdate(BaseModel):
+    memberId: str = Field(min_length=3, max_length=20)
+    type: Optional[str] = Field(default=None, max_length=20)
+    amount: float = Field(gt=0, le=MAX_AMOUNT)
+    date: date
+    month: Optional[str] = Field(default=None, max_length=20)
+    description: Optional[str] = Field(default=None, max_length=255)
+    status: Optional[Literal["Pending", "Paid"]] = None
+
+
+class FinanceTransactionOut(BaseModel):
+    key: str
+    category: str
+    recordId: int
+    memberId: str
+    member: str
+    type: str
+    amount: float
+    date: date
+    createdAt: Optional[datetime] = None
+    description: Optional[str] = None
+    month: Optional[str] = None
+    status: Optional[str] = None
+    source: Optional[str] = None
+
+
+class FinanceSearchResponse(BaseModel):
+    count: int
+    transactions: list[FinanceTransactionOut]

@@ -11,6 +11,10 @@ from sqlalchemy import Engine, text
 
 def run_startup_migrations(engine: Engine) -> None:
     statements = [
+        # --- Admin first-time setup (admin name) ---
+        "ALTER TABLE admins ADD COLUMN IF NOT EXISTS name VARCHAR(150)",
+        "UPDATE admins SET name = 'Admin Officer' WHERE name IS NULL",
+        "ALTER TABLE admins ALTER COLUMN name SET NOT NULL",
         # --- Member archiving (Task 7) ---
         "ALTER TABLE addmembers ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP WITH TIME ZONE",
         "ALTER TABLE addmembers ADD COLUMN IF NOT EXISTS permanent_delete_at TIMESTAMP WITH TIME ZONE",

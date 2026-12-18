@@ -6,11 +6,6 @@ ENV_FILE = Path(__file__).resolve().parent / "venv" / ".env"
 
 config = Config(ENV_FILE)
 
-# Admin credentials - loaded ONLY from the .env file (no hardcoded fallbacks)
-ADMIN_USERNAME = config("ADMIN_USERNAME")
-ADMIN_PASSWORD = config("ADMIN_PASSWORD")
-ADMIN_EMAIL = config("ADMIN_EMAIL")
-
 # JWT settings - loaded ONLY from the .env file
 JWT_SECRET_KEY = config("JWT_SECRET_KEY")
 JWT_ALGORITHM = config("JWT_ALGORITHM", default="HS256")

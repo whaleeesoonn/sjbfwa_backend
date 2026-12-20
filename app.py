@@ -10,6 +10,7 @@ from routes.admin import router as admin_router
 from routes.members import router as member_router
 from routes.finance import router as finance_router
 from routes.grants import router as grants_router
+from routes.reports import router as reports_router
 from services.archive import purge_expired_archived_members
 from services.penalties import apply_loan_penalties
 
@@ -74,6 +75,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 
@@ -81,6 +83,7 @@ app.include_router(admin_router)
 app.include_router(member_router)
 app.include_router(finance_router)
 app.include_router(grants_router)
+app.include_router(reports_router)
 
 
 @app.get("/")

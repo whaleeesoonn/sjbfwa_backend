@@ -5,7 +5,14 @@ from math import ceil
 
 from sqlalchemy.orm import Session
 
-from models.models import addMember
+from models.models import (
+    DuesRecord,
+    GrantRecord,
+    LoanRecord,
+    PenaltyRecord,
+    SavingsRecord,
+    addMember,
+)
 
 RETENTION_DAYS = 10
 
@@ -28,6 +35,25 @@ def restore_member(db: Session, member: addMember) -> None:
     member.permanent_delete_at = None
     db.commit()
     db.refresh(member)
+
+
+def permanently_delete_member(db: Session, member: addMember) -> None:
+    try:
+        for model in (
+            PenaltyRecord,
+            LoanRecord,
+            SavingsRecord,
+            DuesRecord,
+            GrantRecord,
+        ):
+            db.query(model).filter(model.member_id == member.MemberID).delete(
+                synchronize_session=False
+            )
+        db.delete(member)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 
 def remaining_days(permanent_delete_at: datetime | None) -> int:

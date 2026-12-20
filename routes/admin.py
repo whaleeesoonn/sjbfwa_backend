@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import logging
 import threading
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -7,12 +8,16 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from database import get_db
-from models.models import Admin
+from models.models import Admin, addMember
 from schemas.admin import AdminLoginRequest, AdminSetupRequest
 
 from auth.password import hash_password, verify_password
 from auth.jwt import create_access_token
 from auth.dependencies import get_current_admin
+from services.archive import permanently_delete_member
+
+
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter(
@@ -168,4 +173,52 @@ def get_me(
         "role": current_admin.get("role"),
         "email": current_admin.get("sub"),
         "name": "Admin Officer",
+    }
+
+
+@router.delete("/archive/{member_id}/permanent")
+def permanently_delete_archived_member(
+    member_id: str,
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
+    normalized_id = (member_id or "").strip()
+    if not normalized_id or len(normalized_id) > 20:
+        raise HTTPException(status_code=422, detail="Invalid member ID")
+
+    member = (
+        db.query(addMember)
+        .filter(addMember.MemberID == normalized_id)
+        .first()
+    )
+    if member is None:
+        raise HTTPException(status_code=404, detail="Archived member not found")
+    if member.archived_at is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Only archived members can be permanently deleted through "
+                "this endpoint."
+            ),
+        )
+
+    deleted_id = member.MemberID
+    deleted_name = member.fullname
+    try:
+        permanently_delete_member(db, member)
+    except Exception:
+        logger.exception(
+            "Failed to permanently delete archived member %s",
+            deleted_id,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to permanently delete the member. Please try again.",
+        )
+
+    return {
+        "success": True,
+        "message": "Member and all associated records have been permanently deleted.",
+        "MemberID": deleted_id,
+        "fullname": deleted_name,
     }

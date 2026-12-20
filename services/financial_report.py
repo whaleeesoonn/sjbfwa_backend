@@ -58,6 +58,7 @@ MONTH_NAMES = (
 
 FONT_NAME = "Calibri"
 PRIMARY_COLOR = RGBColor(0x12, 0x50, 0x2F)
+MONTH_HEADING_COLOR = RGBColor(0x17, 0x67, 0x3C)
 MUTED_COLOR = RGBColor(0x5B, 0x6B, 0x63)
 WHITE_COLOR = RGBColor(0xFF, 0xFF, 0xFF)
 
@@ -91,6 +92,48 @@ def format_currency(value: Any) -> str:
         amount = 0.0
     sign = "-" if amount < 0 else ""
     return f"{sign}\u20b1{abs(amount):,.2f}"
+
+
+def format_month_year(year: int, month: int) -> str:
+    return f"{MONTH_NAMES[month - 1]} {year}"
+
+
+def _as_date(value: Any) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return date.min
+
+
+def group_transactions_by_month(
+    rows: list[dict[str, Any]],
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    buckets: dict[tuple[int, int] | None, list[dict[str, Any]]] = {}
+    for row in rows:
+        raw_date = row.get("date")
+        if isinstance(raw_date, datetime):
+            raw_date = raw_date.date()
+        key = (raw_date.year, raw_date.month) if isinstance(raw_date, date) else None
+        buckets.setdefault(key, []).append(row)
+
+    ordered_keys = sorted(key for key in buckets if key is not None)
+    if None in buckets:
+        ordered_keys.append(None)
+
+    groups: list[tuple[str, list[dict[str, Any]]]] = []
+    for key in ordered_keys:
+        month_rows = sorted(
+            buckets[key],
+            key=lambda row: (_as_date(row.get("date")), row.get("id") or 0),
+        )
+        label = (
+            format_month_year(key[0], key[1])
+            if key is not None
+            else "Undated Transactions"
+        )
+        groups.append((label, month_rows))
+    return groups
 
 
 def _set_run_font(
@@ -421,8 +464,7 @@ def _add_transactions_table(document, rows) -> None:
 
     ordered_rows = sorted(
         rows,
-        key=lambda row: (row.get("date") or date.min, row.get("id") or 0),
-        reverse=True,
+        key=lambda row: (_as_date(row.get("date")), row.get("id") or 0),
     )
 
     for row_index, record in enumerate(ordered_rows):
@@ -467,7 +509,23 @@ def _add_section_heading(document, index: int, title: str) -> None:
     paragraph.paragraph_format.keep_with_next = True
     paragraph.paragraph_format.line_spacing = 1.0
     run = paragraph.add_run(f"{index}. {title}")
-    _set_run_font(run, size=12.5, bold=True, color=PRIMARY_COLOR)
+    _set_run_font(run, size=12.5, bold=True, italic=False, color=PRIMARY_COLOR)
+
+
+def _add_month_heading(document, label: str) -> None:
+    paragraph = document.add_paragraph(style="Heading 3")
+    paragraph.paragraph_format.space_before = Pt(10)
+    paragraph.paragraph_format.space_after = Pt(3)
+    paragraph.paragraph_format.keep_with_next = True
+    paragraph.paragraph_format.line_spacing = 1.0
+    run = paragraph.add_run(label)
+    _set_run_font(
+        run,
+        size=10.5,
+        bold=True,
+        italic=False,
+        color=MONTH_HEADING_COLOR,
+    )
 
 
 def build_financial_report(
@@ -500,7 +558,9 @@ def build_financial_report(
                 space_after=2,
             )
             continue
-        _add_transactions_table(document, rows)
+        for month_label, month_rows in group_transactions_by_month(rows):
+            _add_month_heading(document, month_label)
+            _add_transactions_table(document, month_rows)
 
     buffer = io.BytesIO()
     document.save(buffer)

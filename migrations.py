@@ -48,6 +48,14 @@ def run_startup_migrations(engine: Engine) -> None:
         # --- Social Funds ledger (Finance Entry improvements) ---
         "ALTER TABLE grant_records ADD COLUMN IF NOT EXISTS type VARCHAR(20) NOT NULL DEFAULT 'Deposit'",
         "CREATE INDEX IF NOT EXISTS ix_grant_records_member_date ON grant_records (member_id, date)",
+        # --- Pagination / server-side search indexes ---
+        'CREATE INDEX IF NOT EXISTS ix_addmembers_active_memberid ON addmembers (archived_at, "MemberID")',
+        "CREATE INDEX IF NOT EXISTS ix_savings_records_member_date ON savings_records (member_id, date)",
+        "CREATE INDEX IF NOT EXISTS ix_loan_records_member_date ON loan_records (member_id, date)",
+        "CREATE INDEX IF NOT EXISTS ix_dues_records_member_date ON dues_records (member_id, date)",
+        "CREATE INDEX IF NOT EXISTS ix_penalty_records_member_date ON penalty_records (member_id, date)",
+        # --- Idempotency cleanup index (table is created by SQLAlchemy create_all) ---
+        "CREATE INDEX IF NOT EXISTS ix_idempotency_keys_expires_at ON idempotency_keys (expires_at)",
     ]
 
     with engine.begin() as connection:

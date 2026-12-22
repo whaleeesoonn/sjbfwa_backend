@@ -193,6 +193,14 @@ class FinanceTransactionOut(BaseModel):
     source: Optional[str] = None
 
 
-class FinanceSearchResponse(BaseModel):
+class FinanceTransactionPage(BaseModel):
+    items: list[FinanceTransactionOut]
+    total: int
+    page: int
+    limit: int
+    total_pages: int
+
+
+class FinanceSearchResponse(FinanceTransactionPage):
     count: int
     transactions: list[FinanceTransactionOut]

@@ -1,6 +1,17 @@
 
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, DateTime, Date, Float, ForeignKey, Index, Text
+from sqlalchemy import (
+    Column,
+    Integer,
+    String,
+    DateTime,
+    Date,
+    Float,
+    ForeignKey,
+    Index,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import relationship
 from database import Base
 from sqlalchemy.sql import func
@@ -69,6 +80,10 @@ class SavingsRecord(Base):
 
     member = relationship("addMember", back_populates="savings_records")
 
+    __table_args__ = (
+        Index("ix_savings_records_member_date", "member_id", "date"),
+    )
+
 
 class LoanRecord(Base):
     __tablename__ = "loan_records"
@@ -81,6 +96,10 @@ class LoanRecord(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     member = relationship("addMember", back_populates="loan_records")
+
+    __table_args__ = (
+        Index("ix_loan_records_member_date", "member_id", "date"),
+    )
 
 
 class DuesRecord(Base):
@@ -95,6 +114,10 @@ class DuesRecord(Base):
 
     member = relationship("addMember", back_populates="dues_records")
 
+    __table_args__ = (
+        Index("ix_dues_records_member_date", "member_id", "date"),
+    )
+
 
 class GrantRecord(Base):
     __tablename__ = "grant_records"
@@ -108,6 +131,10 @@ class GrantRecord(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     member = relationship("addMember", back_populates="grant_records")
+
+    __table_args__ = (
+        Index("ix_grant_records_member_date", "member_id", "date"),
+    )
 
 
 class PenaltyRecord(Base):
@@ -136,6 +163,41 @@ class PenaltyRecord(Base):
             unique=True,
             postgresql_where=(loan_record_id.isnot(None)),
         ),
+        Index("ix_penalty_records_member_date", "member_id", "date"),
+    )
+
+
+class IdempotencyKey(Base):
+    """Stored result for a repeated financial/member write request.
+
+    Rows are scoped to the authenticated administrator and operation, and the
+    unique constraint guarantees only one request can claim a key at a time.
+    Expired rows are purged by the maintenance loop without touching any
+    financial or member records.
+    """
+
+    __tablename__ = "idempotency_keys"
+
+    id = Column(Integer, primary_key=True, index=True)
+    idempotency_key = Column(String(255), nullable=False)
+    admin_id = Column(String(255), nullable=False)
+    operation = Column(String(100), nullable=False)
+    request_hash = Column(String(64), nullable=False)
+    status = Column(String(20), nullable=False, default="processing")
+    response_status = Column(Integer, nullable=True)
+    response_body = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "admin_id",
+            "operation",
+            "idempotency_key",
+            name="uq_idempotency_admin_operation_key",
+        ),
+        Index("ix_idempotency_keys_expires_at", "expires_at"),
     )
 
 

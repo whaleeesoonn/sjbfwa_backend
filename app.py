@@ -12,6 +12,7 @@ from routes.finance import router as finance_router
 from routes.grants import router as grants_router
 from routes.reports import router as reports_router
 from services.archive import purge_expired_archived_members
+from services.idempotency import purge_expired_idempotency_keys
 from services.penalties import apply_loan_penalties
 
 
@@ -26,6 +27,7 @@ def _run_maintenance() -> None:
     db = SessionLocal()
     try:
         purge_expired_archived_members(db)
+        purge_expired_idempotency_keys(db)
         apply_loan_penalties(db)
     except Exception:
         db.rollback()

@@ -76,8 +76,16 @@ def _loan_outstanding(
     return [(loan["id"], loan["date"], loan["outstanding"]) for loan in open_loans]
 
 
-def apply_loan_penalties(db: Session, member_id: str | None = None) -> int:
-    """Create any missing automatic penalties. Safe to call repeatedly."""
+def apply_loan_penalties(
+    db: Session,
+    member_id: str | None = None,
+    commit: bool = True,
+) -> int:
+    """Create any missing automatic penalties. Safe to call repeatedly.
+
+    Pass ``commit=False`` when the caller wants the new penalties to share an
+    outer transaction (for example, an idempotent write request).
+    """
     today = date.today()
 
     member_query = db.query(addMember).filter(addMember.archived_at.is_(None))
@@ -149,7 +157,7 @@ def apply_loan_penalties(db: Session, member_id: str | None = None) -> int:
                 existing.add((loan_id, period))
                 created += 1
 
-    if created:
+    if created and commit:
         db.commit()
 
     return created

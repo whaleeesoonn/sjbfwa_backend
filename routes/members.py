@@ -1,9 +1,12 @@
 # routers/member.py
 
+import math
 import re
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from database import get_db
 from models.models import addMember
@@ -23,6 +26,7 @@ from services.archive import (
     restore_member,
     utcnow,
 )
+from services.idempotency import hash_request, run_idempotent
 
 router = APIRouter(
     prefix="/member",
@@ -35,6 +39,21 @@ AUTO_MEMBER_ID_PATTERN = re.compile(r"^SJB-(\d+)$")
 
 def _normalize_member_id(value: str) -> str:
     return (value or "").strip().upper()
+
+
+def _like_pattern(term: str) -> str:
+    escaped = (
+        term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    )
+    return f"%{escaped}%"
+
+
+def _member_out(member: addMember) -> dict:
+    return {
+        "MemberID": member.MemberID,
+        "fullname": member.fullname,
+        "date_joined": member.date_joined,
+    }
 
 
 def _generate_member_id(db: Session) -> str:
@@ -130,12 +149,7 @@ def member_login(
     }
 
 
-@router.post("/")
-def create_member(
-    payload: MemberCreate,
-    db: Session = Depends(get_db),
-    current_admin: dict = Depends(get_current_admin),
-):
+def _create_member(db: Session, payload: MemberCreate) -> dict:
     if payload.MemberID and payload.MemberID.strip():
         member_id = _normalize_member_id(payload.MemberID)
 
@@ -168,38 +182,94 @@ def create_member(
     )
 
     db.add(new_member)
-    db.commit()
+    try:
+        db.flush()
+    except IntegrityError:
+        raise HTTPException(status_code=409, detail="Member ID already exists")
+
     db.refresh(new_member)
+    joined = new_member.date_joined
+    if isinstance(joined, datetime):
+        joined = joined.isoformat()
 
     return {
         "success": True,
         "message": "Member created successfully",
         "MemberID": new_member.MemberID,
         "fullname": new_member.fullname,
-        "date_joined": new_member.date_joined,
+        "date_joined": joined,
     }
+
+
+@router.post("/")
+def create_member(
+    payload: MemberCreate,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
+    operation = "members.create"
+    return run_idempotent(
+        db,
+        idempotency_key=idempotency_key,
+        admin_id=str(current_admin.get("sub") or "admin"),
+        operation=operation,
+        request_hash=hash_request(
+            operation,
+            {"payload": payload.model_dump(mode="json")},
+        ),
+        handler=lambda: _create_member(db, payload),
+    )
 
 
 @router.get("/")
 def get_members(
+    page: int | None = Query(default=None, ge=1),
+    limit: int | None = Query(default=None, ge=1, le=100),
+    search: str = Query(default="", max_length=120),
     db: Session = Depends(get_db),
     current_admin: dict = Depends(get_current_admin),
 ):
+    term = (search or "").strip()
+    base_query = db.query(addMember).filter(addMember.archived_at.is_(None))
+
+    if term:
+        pattern = _like_pattern(term)
+        base_query = base_query.filter(
+            or_(
+                addMember.MemberID.ilike(pattern, escape="\\"),
+                addMember.fullname.ilike(pattern, escape="\\"),
+            )
+        )
+
+    # Preserve the original list response for existing callers that do not
+    # request a page (for example the finance member directory).
+    if page is None and limit is None and not term:
+        members = base_query.order_by(addMember.MemberID.asc()).all()
+        return [_member_out(member) for member in members]
+
+    current_page = page or 1
+    page_size = limit or 10
+
+    total = int(
+        base_query.with_entities(func.count(addMember.MemberID)).scalar() or 0
+    )
+    total_pages = max(1, math.ceil(total / page_size))
+
     members = (
-        db.query(addMember)
-        .filter(addMember.archived_at.is_(None))
-        .order_by(addMember.MemberID)
+        base_query.order_by(addMember.MemberID.asc())
+        .offset((current_page - 1) * page_size)
+        .limit(page_size)
         .all()
     )
 
-    return [
-        {
-            "MemberID": member.MemberID,
-            "fullname": member.fullname,
-            "date_joined": member.date_joined,
-        }
-        for member in members
-    ]
+    return {
+        "items": [_member_out(member) for member in members],
+        "total": total,
+        "page": current_page,
+        "limit": page_size,
+        "total_pages": total_pages,
+    }
 
 
 @router.get("/archived")

@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 from typing import Optional
 from pydantic import BaseModel, Field
 
@@ -22,3 +22,20 @@ class MemberResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class MemberOut(BaseModel):
+    MemberID: str
+    fullname: str
+    date_joined: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
+class PaginatedMembers(BaseModel):
+    items: list[MemberOut]
+    total: int
+    page: int
+    limit: int
+    total_pages: int

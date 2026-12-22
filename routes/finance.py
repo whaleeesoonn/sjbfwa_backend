@@ -4,10 +4,10 @@
 # is recorded against that specific member.
 
 import math
-from datetime import date
+from datetime import date, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, or_
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from sqlalchemy import String, cast, func, literal, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from database import get_db
@@ -30,8 +30,10 @@ from schemas.finance import (
     FinanceDashboardSummary,
     FinanceEntryUpdate,
     FinanceSearchResponse,
+    FinanceTransactionPage,
 )
 from services.archive import remaining_days
+from services.idempotency import hash_request, run_idempotent
 from services.penalties import (
     PENALTY_MONTHS,
     add_months,
@@ -261,11 +263,15 @@ def _build_profile(member: addMember, db: Session) -> dict:
     ]
     loan_penalty_total = sum(item["amount"] for item in loan_penalties)
 
+    joined = member.date_joined
+    if isinstance(joined, datetime):
+        joined = joined.date()
+
     return {
         "id": member.MemberID,
         "name": member.fullname,
         "status": "Pending" if has_pending_penalty else "Active",
-        "joined": member.date_joined,
+        "joined": joined,
         "savings": savings_balance,
         "loanBalance": loan_balance,
         "duesPaidCount": len(dues_records),
@@ -503,58 +509,266 @@ def get_archived_member_finance(
     return profile
 
 
-@router.get("/search", response_model=FinanceSearchResponse)
-def search_finance_transactions(
-    q: str = Query(default="", max_length=100),
-    db: Session = Depends(get_db),
-    current_admin: dict = Depends(get_current_admin),
-):
-    term = (q or "").strip()
+def _like_pattern(term: str) -> str:
+    escaped = (
+        term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    )
+    return f"%{escaped}%"
 
-    member_query = db.query(addMember).filter(addMember.archived_at.is_(None))
-    if term:
-        pattern = f"%{term}%"
-        member_query = member_query.filter(
+
+def _null_text():
+    return cast(literal(None), String(255))
+
+
+def _transaction_branch(
+    category: str,
+    model,
+    *,
+    type_expr,
+    description_expr,
+    month_expr,
+    status_expr,
+    source_expr,
+    pattern: str = "",
+):
+    statement = (
+        select(
+            literal(category, String(20)).label("category"),
+            model.id.label("record_id"),
+            model.member_id.label("member_id"),
+            addMember.fullname.label("member_name"),
+            type_expr.label("tx_type"),
+            model.amount.label("amount"),
+            model.date.label("tx_date"),
+            model.created_at.label("tx_created_at"),
+            description_expr.label("description"),
+            month_expr.label("month"),
+            status_expr.label("status"),
+            source_expr.label("source"),
+        )
+        .select_from(model)
+        .join(addMember, addMember.MemberID == model.member_id)
+        .where(addMember.archived_at.is_(None))
+    )
+
+    if pattern:
+        statement = statement.where(
             or_(
-                addMember.fullname.ilike(pattern),
-                addMember.MemberID.ilike(pattern),
+                addMember.fullname.ilike(pattern, escape="\\"),
+                addMember.MemberID.ilike(pattern, escape="\\"),
             )
         )
 
-    members = member_query.all()
-    member_names = {member.MemberID: member.fullname for member in members}
-    member_ids = list(member_names)
+    return statement
 
-    if not member_ids:
-        return {"count": 0, "transactions": []}
 
-    transactions = []
-    for category, model in TRANSACTION_CATEGORIES.items():
-        rows = (
-            db.query(model)
-            .filter(model.member_id.in_(member_ids))
-            .order_by(model.date.desc(), model.id.desc())
-            .all()
-        )
-        for row in rows:
-            transactions.append(
-                _transaction_out(
-                    category,
-                    row,
-                    member_names.get(row.member_id, row.member_id),
+def _transaction_branches(pattern: str, category: str | None):
+    categories = [category] if category else list(TRANSACTION_CATEGORIES)
+    branches = []
+
+    for name in categories:
+        if name == "savings":
+            branches.append(
+                _transaction_branch(
+                    name,
+                    SavingsRecord,
+                    type_expr=SavingsRecord.type,
+                    description_expr=_null_text(),
+                    month_expr=_null_text(),
+                    status_expr=_null_text(),
+                    source_expr=_null_text(),
+                    pattern=pattern,
+                )
+            )
+        elif name == "loan":
+            branches.append(
+                _transaction_branch(
+                    name,
+                    LoanRecord,
+                    type_expr=LoanRecord.type,
+                    description_expr=_null_text(),
+                    month_expr=_null_text(),
+                    status_expr=_null_text(),
+                    source_expr=_null_text(),
+                    pattern=pattern,
+                )
+            )
+        elif name == "dues":
+            branches.append(
+                _transaction_branch(
+                    name,
+                    DuesRecord,
+                    type_expr=literal("Monthly Dues", String(20)),
+                    description_expr=DuesRecord.month,
+                    month_expr=DuesRecord.month,
+                    status_expr=_null_text(),
+                    source_expr=_null_text(),
+                    pattern=pattern,
+                )
+            )
+        elif name == "social":
+            branches.append(
+                _transaction_branch(
+                    name,
+                    GrantRecord,
+                    type_expr=func.coalesce(
+                        GrantRecord.type, literal("Deposit", String(20))
+                    ),
+                    description_expr=GrantRecord.purpose,
+                    month_expr=_null_text(),
+                    status_expr=_null_text(),
+                    source_expr=_null_text(),
+                    pattern=pattern,
+                )
+            )
+        elif name == "penalties":
+            branches.append(
+                _transaction_branch(
+                    name,
+                    PenaltyRecord,
+                    type_expr=literal("Penalty", String(20)),
+                    description_expr=PenaltyRecord.reason,
+                    month_expr=_null_text(),
+                    status_expr=PenaltyRecord.status,
+                    source_expr=PenaltyRecord.source,
+                    pattern=pattern,
                 )
             )
 
-    transactions.sort(
-        key=lambda item: (
-            str(item["date"]),
-            str(item["createdAt"] or ""),
-            item["key"],
-        ),
-        reverse=True,
-    )
+    return branches
 
-    return {"count": len(transactions), "transactions": transactions}
+
+def _transaction_from_row(row) -> dict:
+    category = row["category"]
+    if category == "dues":
+        tx_type = "Monthly Dues"
+    elif category == "penalties":
+        tx_type = "Penalty"
+    elif category == "social":
+        tx_type = row["tx_type"] or "Deposit"
+    else:
+        tx_type = row["tx_type"]
+
+    record_id = int(row["record_id"])
+    return {
+        "key": f"{category}-{record_id}",
+        "category": category,
+        "recordId": record_id,
+        "memberId": row["member_id"],
+        "member": row["member_name"] or row["member_id"],
+        "type": tx_type,
+        "amount": float(row["amount"]),
+        "date": row["tx_date"],
+        "createdAt": row["tx_created_at"],
+        "description": row["description"],
+        "month": row["month"],
+        "status": row["status"],
+        "source": row["source"],
+    }
+
+
+def _normalize_category(category: str) -> str:
+    value = (category or "").strip().lower()
+    if value in {"", "all"}:
+        return ""
+    if value not in TRANSACTION_CATEGORIES:
+        raise HTTPException(status_code=422, detail="Invalid transaction category.")
+    return value
+
+
+def _query_transactions_page(
+    db: Session,
+    *,
+    page: int,
+    limit: int,
+    search: str,
+    category: str,
+) -> tuple[list[dict], int, int]:
+    term = (search or "").strip()
+    pattern = _like_pattern(term) if term else ""
+    branches = _transaction_branches(pattern, category)
+    combined = union_all(*branches).subquery("transactions")
+
+    total = int(
+        db.execute(select(func.count()).select_from(combined)).scalar() or 0
+    )
+    total_pages = max(1, math.ceil(total / limit)) if total else 1
+
+    offset = (page - 1) * limit
+    rows = []
+    if total and offset < total:
+        statement = (
+            select(combined)
+            .order_by(
+                combined.c.tx_date.desc(),
+                combined.c.tx_created_at.desc(),
+                combined.c.category.asc(),
+                combined.c.record_id.desc(),
+            )
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = db.execute(statement).mappings().all()
+
+    return [_transaction_from_row(row) for row in rows], total, total_pages
+
+
+@router.get("/transactions", response_model=FinanceTransactionPage)
+def list_finance_transactions(
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=10, ge=1, le=100),
+    search: str = Query(default="", max_length=100),
+    q: str = Query(default="", max_length=100),
+    category: str = Query(default="", max_length=20),
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
+    term = (search or q or "").strip()
+    normalized_category = _normalize_category(category)
+    items, total, total_pages = _query_transactions_page(
+        db,
+        page=page,
+        limit=limit,
+        search=term,
+        category=normalized_category,
+    )
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "total_pages": total_pages,
+    }
+
+
+@router.get("/search", response_model=FinanceSearchResponse)
+def search_finance_transactions(
+    q: str = Query(default="", max_length=100),
+    search: str = Query(default="", max_length=100),
+    category: str = Query(default="", max_length=20),
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=10, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
+    term = (search or q or "").strip()
+    normalized_category = _normalize_category(category)
+    items, total, total_pages = _query_transactions_page(
+        db,
+        page=page,
+        limit=limit,
+        search=term,
+        category=normalized_category,
+    )
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "total_pages": total_pages,
+        "count": total,
+        "transactions": items,
+    }
 
 
 @router.put("/transactions/{category}/{record_id}")
@@ -747,13 +961,42 @@ def get_member_finance(
     return _build_profile(member, db)
 
 
-@router.post("/{member_id}/savings", response_model=MemberFinanceProfile)
-def add_savings_entry(
+def _profile_response(member: addMember, db: Session) -> dict:
+    profile = _build_profile(member, db)
+    return MemberFinanceProfile.model_validate(profile).model_dump(mode="json")
+
+
+def _finance_write(
+    db: Session,
+    *,
+    idempotency_key: str | None,
+    current_admin: dict,
+    operation: str,
+    member_id: str,
+    payload,
+    handler,
+) -> dict:
+    return run_idempotent(
+        db,
+        idempotency_key=idempotency_key,
+        admin_id=str(current_admin.get("sub") or "admin"),
+        operation=operation,
+        request_hash=hash_request(
+            operation,
+            {
+                "memberId": member_id,
+                "payload": payload.model_dump(mode="json"),
+            },
+        ),
+        handler=handler,
+    )
+
+
+def _apply_savings_entry(
+    db: Session,
     member_id: str,
     payload: SavingsCreate,
-    db: Session = Depends(get_db),
-    current_admin: dict = Depends(get_current_admin),
-):
+) -> dict:
     if not math.isfinite(payload.amount) or payload.amount <= 0:
         raise HTTPException(status_code=422, detail="Amount must be greater than zero")
 
@@ -770,7 +1013,6 @@ def add_savings_entry(
         available = float(balance or 0.0)
 
         if _cents(payload.amount) > _cents(available):
-            db.rollback()
             raise HTTPException(
                 status_code=400,
                 detail=INSUFFICIENT_BALANCE_MESSAGE,
@@ -783,7 +1025,6 @@ def add_savings_entry(
             date=payload.date,
         )
         db.add(entry)
-        db.commit()
     else:
         member = _get_member_or_404(member_id, db)
         entry = SavingsRecord(
@@ -793,21 +1034,38 @@ def add_savings_entry(
             date=payload.date,
         )
         db.add(entry)
-        db.commit()
 
-    return _build_profile(member, db)
+    db.flush()
+    return _profile_response(member, db)
 
 
-@router.post("/{member_id}/loan", response_model=MemberFinanceProfile)
-def add_loan_entry(
+@router.post("/{member_id}/savings", response_model=MemberFinanceProfile)
+def add_savings_entry(
     member_id: str,
-    payload: LoanCreate,
+    payload: SavingsCreate,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
     current_admin: dict = Depends(get_current_admin),
 ):
+    return _finance_write(
+        db,
+        idempotency_key=idempotency_key,
+        current_admin=current_admin,
+        operation="finance.savings",
+        member_id=member_id,
+        payload=payload,
+        handler=lambda: _apply_savings_entry(db, member_id, payload),
+    )
+
+
+def _apply_loan_entry(db: Session, member_id: str, payload: LoanCreate) -> dict:
     member = _get_member_or_404(member_id, db)
 
-    signed_amount = abs(payload.amount) if payload.type == "New Loan" else -abs(payload.amount)
+    signed_amount = (
+        abs(payload.amount)
+        if payload.type == "New Loan"
+        else -abs(payload.amount)
+    )
     entry = LoanRecord(
         member_id=member.MemberID,
         type=payload.type,
@@ -815,20 +1073,34 @@ def add_loan_entry(
         date=payload.date,
     )
     db.add(entry)
-    db.commit()
+    db.flush()
 
-    apply_loan_penalties(db, member.MemberID)
+    apply_loan_penalties(db, member.MemberID, commit=False)
+    db.flush()
 
-    return _build_profile(member, db)
+    return _profile_response(member, db)
 
 
-@router.post("/{member_id}/dues", response_model=MemberFinanceProfile)
-def add_dues_entry(
+@router.post("/{member_id}/loan", response_model=MemberFinanceProfile)
+def add_loan_entry(
     member_id: str,
-    payload: DuesCreate,
+    payload: LoanCreate,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
     current_admin: dict = Depends(get_current_admin),
 ):
+    return _finance_write(
+        db,
+        idempotency_key=idempotency_key,
+        current_admin=current_admin,
+        operation="finance.loan",
+        member_id=member_id,
+        payload=payload,
+        handler=lambda: _apply_loan_entry(db, member_id, payload),
+    )
+
+
+def _apply_dues_entry(db: Session, member_id: str, payload: DuesCreate) -> dict:
     member = _get_member_or_404(member_id, db)
 
     entry = DuesRecord(
@@ -838,18 +1110,31 @@ def add_dues_entry(
         date=payload.date,
     )
     db.add(entry)
-    db.commit()
+    db.flush()
 
-    return _build_profile(member, db)
+    return _profile_response(member, db)
 
 
-@router.post("/{member_id}/grants", response_model=MemberFinanceProfile)
-def add_grant_entry(
+@router.post("/{member_id}/dues", response_model=MemberFinanceProfile)
+def add_dues_entry(
     member_id: str,
-    payload: GrantCreate,
+    payload: DuesCreate,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
     current_admin: dict = Depends(get_current_admin),
 ):
+    return _finance_write(
+        db,
+        idempotency_key=idempotency_key,
+        current_admin=current_admin,
+        operation="finance.dues",
+        member_id=member_id,
+        payload=payload,
+        handler=lambda: _apply_dues_entry(db, member_id, payload),
+    )
+
+
+def _apply_grant_entry(db: Session, member_id: str, payload: GrantCreate) -> dict:
     if not math.isfinite(payload.amount) or payload.amount <= 0:
         raise HTTPException(status_code=422, detail="Amount must be greater than zero")
 
@@ -858,7 +1143,6 @@ def add_grant_entry(
         available = _balance(db, GrantRecord, member.MemberID)
 
         if _cents(payload.amount) > _cents(available):
-            db.rollback()
             raise HTTPException(
                 status_code=400,
                 detail=SOCIAL_FUNDS_INSUFFICIENT_MESSAGE,
@@ -881,18 +1165,31 @@ def add_grant_entry(
         date=payload.date,
     )
     db.add(entry)
-    db.commit()
+    db.flush()
 
-    return _build_profile(member, db)
+    return _profile_response(member, db)
 
 
-@router.post("/{member_id}/penalties", response_model=MemberFinanceProfile)
-def add_penalty_entry(
+@router.post("/{member_id}/grants", response_model=MemberFinanceProfile)
+def add_grant_entry(
     member_id: str,
-    payload: PenaltyCreate,
+    payload: GrantCreate,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
     current_admin: dict = Depends(get_current_admin),
 ):
+    return _finance_write(
+        db,
+        idempotency_key=idempotency_key,
+        current_admin=current_admin,
+        operation="finance.grants",
+        member_id=member_id,
+        payload=payload,
+        handler=lambda: _apply_grant_entry(db, member_id, payload),
+    )
+
+
+def _apply_penalty_entry(db: Session, member_id: str, payload: PenaltyCreate) -> dict:
     member = _get_member_or_404(member_id, db)
 
     entry = PenaltyRecord(
@@ -904,6 +1201,25 @@ def add_penalty_entry(
         source="Manual",
     )
     db.add(entry)
-    db.commit()
+    db.flush()
 
-    return _build_profile(member, db)
+    return _profile_response(member, db)
+
+
+@router.post("/{member_id}/penalties", response_model=MemberFinanceProfile)
+def add_penalty_entry(
+    member_id: str,
+    payload: PenaltyCreate,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(get_current_admin),
+):
+    return _finance_write(
+        db,
+        idempotency_key=idempotency_key,
+        current_admin=current_admin,
+        operation="finance.penalties",
+        member_id=member_id,
+        payload=payload,
+        handler=lambda: _apply_penalty_entry(db, member_id, payload),
+    )
